@@ -17,10 +17,16 @@ switches to a cell-mode BFS over bytearrays (walls pre-marked visited,
 built from open_mask via bin() -- no per-bit iteration). Cell mode costs
 ~1 us per 1-bit level versus ~2.4 us (and up to ~3.5 us on 120x120) for
 a bigint level, so serpentine/spiral/braided corridors run several
-times faster. If a frontier ever grows past 24 cells in cell mode (the
+times faster. In cell mode a 1-cell frontier with a known direction
+walks a straight corridor run in one tight loop -- each step is one
+level, checked against the walls and the other side's visits exactly as
+the general expansion would -- instead of rebuilding a 1-element
+frontier list per level; turns and branches fall back to the general
+expansion. If a frontier ever grows past 24 cells in cell mode (the
 corridor opened into a room), the cell-phase visits are folded back into
-the bigint visited sets and bigint mode resumes. Exact BFS throughout:
-no approximations, no diagonal moves, no wrapping."""
+the bigint visited sets by converting the visited bytearrays back to
+ints and bigint mode resumes. Exact BFS throughout: no approximations,
+no diagonal moves, no wrapping."""
 
 import os
 import sys
@@ -29,6 +35,13 @@ import sys
 _TBL = bytes(49 if i in (46, 83, 69) else 48 for i in range(256))
 # '0' -> 0, '1' -> 1 (for bin() strings)
 _TO01B = bytes(0 if i == 48 else (1 if i == 49 else i) for i in range(256))
+# 0 -> '0', 1 -> '1' (inverse of _TO01B, for folding visits back to ints)
+_B2A = bytes(48 if i == 0 else (49 if i == 1 else i) for i in range(256))
+
+
+def _vis_int(vis, W, L):
+    """int with bit j set iff vis[W+j] (0/1 bytearray over the padded grid)."""
+    return int(bytes(vis[W:W + L]).translate(_B2A)[::-1], 2)
 
 
 def _pack(lst, W, L):
@@ -65,11 +78,40 @@ def solve_maze(open_mask, sbit, ebit, W, L):
     cell = False
     frf = frb = None
     visf = visb = None
-    seen_f = seen_b = None
+    prevf = prevb = None
     while True:
         if cell:
             while frf and frb:
                 if len(frf) <= len(frb):
+                    if len(frf) == 1 and prevf is not None:
+                        # Walk a straight corridor run: from a 1-cell
+                        # frontier whose direction is known, each step
+                        # ahead is exactly one level -- same checks the
+                        # general expansion would do (ahead open, both
+                        # side cells closed, other side not met), just
+                        # without rebuilding a frontier list per level.
+                        # A turn, branch or dead end breaks to the
+                        # general expansion below.
+                        u = frf[0]
+                        d = u - prevf
+                        perp = W if d == 1 or d == -1 else 1
+                        walked = False
+                        while True:
+                            v = u + d
+                            if visf[v]:
+                                break
+                            if not (visf[u - perp] & visf[u + perp]):
+                                break
+                            df += 1
+                            if visb[v]:
+                                return df + db
+                            visf[v] = 1
+                            prevf = u
+                            u = v
+                            walked = True
+                        if walked:
+                            frf = [u]
+                            continue
                     df += 1
                     nf = []
                     ap = nf.append
@@ -98,18 +140,39 @@ def solve_maze(open_mask, sbit, ebit, W, L):
                                 return df + db
                             visf[v] = 1
                             ap(v)
-                    seen_f.extend(nf)
                     if len(nf) > 24:
                         ff = _pack(nf, W, L)
                         fb = _pack(frb, W, L)
-                        vf |= _pack(seen_f, W, L)
-                        vb |= _pack(seen_b, W, L)
+                        vf |= _vis_int(visf, W, L)
+                        vb |= _vis_int(visb, W, L)
                         cell = False
                         tiny_seen = False
                         probe_at = df + db + 32
                         break
+                    prevf = frf[0] if len(frf) == 1 and len(nf) == 1 else None
                     frf = nf
                 else:
+                    if len(frb) == 1 and prevb is not None:
+                        u = frb[0]
+                        d = u - prevb
+                        perp = W if d == 1 or d == -1 else 1
+                        walked = False
+                        while True:
+                            v = u + d
+                            if visb[v]:
+                                break
+                            if not (visb[u - perp] & visb[u + perp]):
+                                break
+                            db += 1
+                            if visf[v]:
+                                return df + db
+                            visb[v] = 1
+                            prevb = u
+                            u = v
+                            walked = True
+                        if walked:
+                            frb = [u]
+                            continue
                     db += 1
                     nb = []
                     ap = nb.append
@@ -138,16 +201,16 @@ def solve_maze(open_mask, sbit, ebit, W, L):
                                 return df + db
                             visb[v] = 1
                             ap(v)
-                    seen_b.extend(nb)
                     if len(nb) > 24:
                         ff = _pack(frf, W, L)
                         fb = _pack(nb, W, L)
-                        vf |= _pack(seen_f, W, L)
-                        vb |= _pack(seen_b, W, L)
+                        vf |= _vis_int(visf, W, L)
+                        vb |= _vis_int(visb, W, L)
                         cell = False
                         tiny_seen = False
                         probe_at = df + db + 32
                         break
+                    prevb = frb[0] if len(frb) == 1 and len(nb) == 1 else None
                     frb = nb
             if cell:
                 return -1
@@ -190,8 +253,7 @@ def solve_maze(open_mask, sbit, ebit, W, L):
                                          .translate(_TO01B))
                         frf = _bits_list(ff, W)
                         frb = _bits_list(fb, W)
-                        seen_f = []
-                        seen_b = []
+                        prevf = prevb = None
                         cell = True
                         break
                     tiny_seen = True
